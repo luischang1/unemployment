@@ -560,6 +560,7 @@
           <option value="create">Create JSON file</option>
         </select>
         <button class="btn btn-ghost" id="fileActionBtn">Use file</button>
+        <button class="btn btn-ghost" id="pickFileBtn" style="display:none;" title="Choose the data file again">Pick file again</button>
         <input type="file" id="importFile" accept="application/json" style="display:none">
       </div>
     </div>
@@ -576,7 +577,7 @@
     "Headers and footers" for a clean printout — that setting belongs to the browser's print dialog, not this page,
     so it can't be turned off automatically.
   </p>
-  <p class="version">Version 4.17 &middot; 20261125 &middot; Page loads before the file check; Reconnect file asks for permission directly</p>
+  <p class="version">Version 4.18 &middot; 20261125 &middot; Pick file again button; shorter wait on Reconnect file</p>
 </div>
 
 <div class="addbar">
@@ -1203,10 +1204,10 @@ async function createNewDataFile() {
   }
 }
 async function reconnectFile() {
-  toast('Asking the browser for permission\u2026');
+  toast('Asking the browser for permission\u2026 if nothing appears in 12 seconds, you can pick the file again');
   try {
     /* Straight to requestPermission: queryPermission is the call that can stall on some setups. */
-    const perm = await withTimeout(fileHandle.requestPermission({ mode: 'readwrite' }), 60000, 'Asking for file permission');
+    const perm = await withTimeout(fileHandle.requestPermission({ mode: 'readwrite' }), 12000, 'Asking for file permission');
     if (perm !== 'granted') throw new Error('permission was not granted');
     const added = await withTimeout(readFromHandle(true), 10000, 'Reading ' + fileHandle.name);
     fileHandleVerified = true; fileProblem = ''; reconnectFailed = false;
@@ -1244,6 +1245,8 @@ function updateFileUI() {
     status.classList.add('warn');
     fileUseAction = { label: 'Use file', onclick: FS_SUPPORTED ? chooseExistingFile : () => $('importFile').click() };
   }
+  $('pickFileBtn').style.display = (!READ_ONLY && FS_SUPPORTED && fileHandle && !fileHandleVerified && !reconnectFailed) ? '' : 'none';
+  $('pickFileBtn').onclick = chooseExistingFile;
   if (fileProblem && !READ_ONLY) {
     status.textContent += ' (' + fileProblem + ')';
     status.classList.add('warn');
