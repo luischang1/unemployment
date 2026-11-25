@@ -576,7 +576,7 @@
     "Headers and footers" for a clean printout — that setting belongs to the browser's print dialog, not this page,
     so it can't be turned off automatically.
   </p>
-  <p class="version">Version 4.16 &middot; 20261125 &middot; Startup no longer hangs on the saved data file and says what failed</p>
+  <p class="version">Version 4.17 &middot; 20261125 &middot; Page loads before the file check; Reconnect file asks for permission directly</p>
 </div>
 
 <div class="addbar">
@@ -1136,14 +1136,33 @@ async function verifyPermission(handle, forWrite) {
   if ((await handle.requestPermission(opts)) === 'granted') return true;
   return false;
 }
-async function readFromHandle() {
+/* Entries saved only in this browser (the file was disconnected at the time) are carried into the file's data
+   instead of being replaced by it. Matched by id; anything the file already deleted stays deleted. */
+function mergeLocalInto(fileState, localState) {
+  const have = new Set(fileState.activities.map(a => a.id));
+  const gone = new Set((fileState.deleted || []).map(a => a.id));
+  let added = 0;
+  (localState.activities || []).forEach(a => {
+    if (!have.has(a.id) && !gone.has(a.id)) { fileState.activities.push(a); added++; }
+  });
+  return added;
+}
+async function readFromHandle(mergeLocal) {
   const file = await fileHandle.getFile();
   const text = await file.text();
+  let next;
   try {
-    state = normalizeState(JSON.parse(text));
+    next = normalizeState(JSON.parse(text));
   } catch (e) {
-    state = { activities: [], deleted: [], rules: DEFAULT_RULES };
+    next = { activities: [], deleted: [], rules: DEFAULT_RULES };
   }
+  const added = mergeLocal ? mergeLocalInto(next, state) : 0;
+  state = next;
+  if (added) {
+    try { localStorage.setItem(KEY, JSON.stringify(serializeState())); } catch (e) {}
+    try { await writeToHandle(); } catch (e) {}
+  }
+  return added;
 }
 async function writeToHandle(payload) {
   const writable = await fileHandle.createWritable();
@@ -1184,18 +1203,24 @@ async function createNewDataFile() {
   }
 }
 async function reconnectFile() {
-  const ok = await verifyPermission(fileHandle, true);
-  if (ok) {
-    fileHandleVerified = true;
-    await readFromHandle();
-    render();
+  toast('Asking the browser for permission\u2026');
+  try {
+    /* Straight to requestPermission: queryPermission is the call that can stall on some setups. */
+    const perm = await withTimeout(fileHandle.requestPermission({ mode: 'readwrite' }), 60000, 'Asking for file permission');
+    if (perm !== 'granted') throw new Error('permission was not granted');
+    const added = await withTimeout(readFromHandle(true), 10000, 'Reading ' + fileHandle.name);
+    fileHandleVerified = true; fileProblem = ''; reconnectFailed = false;
+    buildCompanyOptions(); render(); updateFileUI();
+    toast(added ? 'Reconnected. ' + added + (added === 1 ? ' entry' : ' entries') + ' from this browser added to the file'
+                : 'Reconnected to ' + fileHandle.name);
+  } catch (e) {
+    reconnectFailed = true; fileProblem = e.message;
     updateFileUI();
-    toast('Reconnected to ' + fileHandle.name);
-  } else {
-    toast('Permission denied');
+    toast('Could not reconnect: ' + e.message);
   }
 }
 let fileProblem = '';
+let reconnectFailed = false;
 let fileUseAction = { label: 'Use file', onclick: FS_SUPPORTED ? chooseExistingFile : () => $('importFile').click() };
 function updateFileUI() {
   const status = $('fileStatus');
@@ -1205,6 +1230,10 @@ function updateFileUI() {
     fileUseAction = { label: 'Use file', onclick: () => $('importFile').click() };
   } else if (fileHandle && fileHandleVerified) {
     status.textContent = 'Saving to ' + fileHandle.name;
+    fileUseAction = { label: 'Use file', onclick: chooseExistingFile };
+  } else if (fileHandle && !fileHandleVerified && reconnectFailed) {
+    status.textContent = 'Could not reopen ' + fileHandle.name + '. Click Use file and pick it again.';
+    status.classList.add('warn');
     fileUseAction = { label: 'Use file', onclick: chooseExistingFile };
   } else if (fileHandle && !fileHandleVerified) {
     status.textContent = fileHandle.name;
@@ -1267,20 +1296,24 @@ async function load() {
   } else {
     seed();
   }
-
+}
+/* Runs after the first render, so a slow or stalled file check never holds up the page. */
+async function connectSavedFile() {
   if (FS_SUPPORTED) {
     try {
       const handle = await withTimeout(idbGet('fileHandle'), 5000, 'Looking up the saved file');
       if (handle) {
         fileHandle = handle;
-        const perm = await withTimeout(handle.queryPermission({ mode: 'readwrite' }), 5000, 'Checking file permission');
+        const perm = await withTimeout(handle.queryPermission({ mode: 'readwrite' }), 3000, 'Checking file permission');
         if (perm === 'granted') {
-          await withTimeout(readFromHandle(), 10000, 'Reading ' + handle.name);
+          const added = await withTimeout(readFromHandle(true), 10000, 'Reading ' + handle.name);
           fileHandleVerified = true;
+          buildCompanyOptions(); render();
+          if (added) toast(added + (added === 1 ? ' entry' : ' entries') + ' from this browser added to the file');
         }
       }
     } catch (e) {
-      /* Leave the file unverified so nothing is written to it; the page still works from this browser's copy. */
+      /* Leave the file unverified so nothing is written to it; the page keeps working from this browser's copy. */
       fileProblem = e.message;
     }
   }
@@ -2190,11 +2223,10 @@ $('recalcBtn').onclick = async () => {
   } catch (e) {
     console.error(e);
     fileProblem = e.message;
-    $('fileButtons').style.display = 'flex';
-    updateFileUI();
   }
   buildCompanyOptions();
   render();
+  await connectSavedFile();
 })();
 </script>
 </body>
