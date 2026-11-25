@@ -576,7 +576,7 @@
     "Headers and footers" for a clean printout — that setting belongs to the browser's print dialog, not this page,
     so it can't be turned off automatically.
   </p>
-  <p class="version">Version 4.15 &middot; 20261118 &middot; Mark inactive by filters defaults to 60 days back</p>
+  <p class="version">Version 4.16 &middot; 20261125 &middot; Startup no longer hangs on the saved data file and says what failed</p>
 </div>
 
 <div class="addbar">
@@ -1096,9 +1096,11 @@ const IDB_NAME = 'twc-worksearch-db', IDB_STORE = 'handles';
 function idbOpen() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, 1);
+    const timer = setTimeout(() => reject(new Error('the browser storage did not respond')), 4000);
     req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => { clearTimeout(timer); resolve(req.result); };
+    req.onerror = () => { clearTimeout(timer); reject(req.error); };
+    req.onblocked = () => { clearTimeout(timer); reject(new Error('the browser storage is blocked by another tab')); };
   });
 }
 async function idbSet(key, val) {
@@ -1118,6 +1120,13 @@ async function idbGet(key) {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
+}
+
+/* A browser call that never settles (a sleeping or unavailable file, a hung permission check) must not freeze startup. */
+function withTimeout(promise, ms, what) {
+  let timer;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(what + ' timed out')), ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
 
 /* ---------- File System Access: read/write the JSON data file ---------- */
@@ -1186,6 +1195,7 @@ async function reconnectFile() {
     toast('Permission denied');
   }
 }
+let fileProblem = '';
 let fileUseAction = { label: 'Use file', onclick: FS_SUPPORTED ? chooseExistingFile : () => $('importFile').click() };
 function updateFileUI() {
   const status = $('fileStatus');
@@ -1204,6 +1214,10 @@ function updateFileUI() {
     status.textContent = 'No data file connected — changes are only saved in this browser.';
     status.classList.add('warn');
     fileUseAction = { label: 'Use file', onclick: FS_SUPPORTED ? chooseExistingFile : () => $('importFile').click() };
+  }
+  if (fileProblem && !READ_ONLY) {
+    status.textContent += ' (' + fileProblem + ')';
+    status.classList.add('warn');
   }
   syncFileActionBtn();
 }
@@ -1246,7 +1260,8 @@ function seed() {
 }
 
 async function load() {
-  const cached = localStorage.getItem(KEY);
+  let cached = null;
+  try { cached = localStorage.getItem(KEY); } catch (e) { fileProblem = 'browser storage is unavailable'; }
   if (cached) {
     try { state = normalizeState(JSON.parse(cached)); } catch (e) { seed(); }
   } else {
@@ -1255,16 +1270,19 @@ async function load() {
 
   if (FS_SUPPORTED) {
     try {
-      const handle = await idbGet('fileHandle');
+      const handle = await withTimeout(idbGet('fileHandle'), 5000, 'Looking up the saved file');
       if (handle) {
         fileHandle = handle;
-        const perm = await handle.queryPermission({ mode: 'readwrite' });
+        const perm = await withTimeout(handle.queryPermission({ mode: 'readwrite' }), 5000, 'Checking file permission');
         if (perm === 'granted') {
+          await withTimeout(readFromHandle(), 10000, 'Reading ' + handle.name);
           fileHandleVerified = true;
-          await readFromHandle();
         }
       }
-    } catch (e) { /* IndexedDB unavailable (e.g. some file:// contexts) — user can reconnect manually */ }
+    } catch (e) {
+      /* Leave the file unverified so nothing is written to it; the page still works from this browser's copy. */
+      fileProblem = e.message;
+    }
   }
   $('fileButtons').style.display = 'flex';
   updateFileUI();
@@ -2167,7 +2185,14 @@ $('recalcBtn').onclick = async () => {
 };
 
 (async () => {
-  await load();
+  try {
+    await load();
+  } catch (e) {
+    console.error(e);
+    fileProblem = e.message;
+    $('fileButtons').style.display = 'flex';
+    updateFileUI();
+  }
   buildCompanyOptions();
   render();
 })();
